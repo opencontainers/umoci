@@ -109,6 +109,9 @@ func getLayerCompressAlgorithm(mediaType string) (string, blobcompress.Algorithm
 // FIXME: This interface is ugly.
 func UnpackManifest(ctx context.Context, engine cas.Engine, bundle string, manifest ispec.Manifest, opt *UnpackOptions) (Err error) {
 	opt = opt.fill()
+	if opt.FsEval != nil {
+		return fmt.Errorf("%w: custom FsEval is only supported by UnpackLayer and TarExtractor", internal.ErrUnimplemented)
+	}
 
 	// Create the bundle directory. We only error out if config.json or rootfs/
 	// already exists, because we cannot be sure that the user intended us to
@@ -175,6 +178,9 @@ func UnpackManifest(ctx context.Context, engine cas.Engine, bundle string, manif
 // Some verification is done during image extraction.
 func UnpackRootfs(ctx context.Context, engine cas.Engine, rootfsPath string, manifest ispec.Manifest, opt *UnpackOptions) (Err error) {
 	opt = opt.fill()
+	if opt.FsEval != nil {
+		return fmt.Errorf("%w: custom FsEval is only supported by UnpackLayer and TarExtractor", internal.ErrUnimplemented)
+	}
 
 	// TODO: For now, unpacking layers into a bundle with the overlayfs on-disk
 	// format is not supported, because we still unpack everything into a

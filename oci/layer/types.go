@@ -25,6 +25,8 @@ import (
 
 	ispec "github.com/opencontainers/image-spec/specs-go/v1"
 	rspec "github.com/opencontainers/runtime-spec/specs-go"
+
+	"github.com/opencontainers/umoci/pkg/fseval"
 )
 
 // OnDiskFormat represents the on-disk file format that is used when extracting
@@ -147,6 +149,13 @@ type UnpackOptions struct {
 
 	// StartFrom is the descriptor in the manifest to start unpacking from.
 	StartFrom ispec.Descriptor
+
+	// FsEval overrides the filesystem used by UnpackLayer and TarExtractor.
+	// UnpackRootfs and UnpackManifest require a disk root and reject this
+	// option. For a non-disk backend, implement fseval.Lchowner to handle
+	// ownership changes without calling os.Lchown. When nil,
+	// fseval.Default (or fseval.Rootless when Rootless is set) is used.
+	FsEval fseval.FsEval
 }
 
 // fill replaces nil values in UnpackOptions with the correct default values.
