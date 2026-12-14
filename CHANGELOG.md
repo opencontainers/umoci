@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased] ##
 
+### Added ###
+* Go callers can use `layer.UnpackOptions.FsEval` with `UnpackLayer` and
+  `NewTarExtractor` to [merge OCI layers in memory](doc/site/advanced/memrootfs.md)
+  and optionally stream regular files to caller-managed storage.
+
 ### Fixed ###
 * Previously umoci would always overwrite the `HOME` environment variable with
   the home directory configured in the container image's `/etc/passwd` (if the

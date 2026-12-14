@@ -23,6 +23,7 @@
 package fseval
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -85,4 +86,15 @@ type FsEval interface {
 
 	// Walk is equivalent to filepath.Walk.
 	Walk(root string, fn filepath.WalkFunc) error
+}
+
+// WriterCreator is an optional FsEval extension that creates a writable stream
+// without requiring a host *os.File descriptor.
+type WriterCreator interface {
+	CreateWriter(path string) (io.WriteCloser, error)
+}
+
+// Lchowner is an optional FsEval extension that implements os.Lchown.
+type Lchowner interface {
+	Lchown(path string, uid, gid int) error
 }

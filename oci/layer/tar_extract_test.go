@@ -22,6 +22,7 @@ package layer
 import (
 	"archive/tar"
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -141,71 +142,121 @@ func TestUnpackEntrySymlinkScoping(t *testing.T) {
 	}
 }
 
-// TestUnpackEntryNonDirParent makes sure that extracting a subpath underneath
-// a non-directory will result in no errors and the directory should instead
-// https://github.com/opencontainers/umoci/issues/546
-func TestUnpackEntryNonDirParent(t *testing.T) {
-	dir := t.TempDir()
-
-	dentries := []tarDentry{
-		{path: "nondir", ftype: tar.TypeReg},
-		{path: "nondir/foo/bar/baz", ftype: tar.TypeReg},
-	}
-
-	unpackOptions := UnpackOptions{
-		OnDiskFormat: DirRootfs{
-			MapOptions: MapOptions{
-				Rootless: os.Geteuid() != 0,
-			},
-		},
-	}
-
-	te := NewTarExtractor(&unpackOptions)
-
-	for _, de := range dentries {
-		hdr, rdr := tarFromDentry(de)
-		err := te.UnpackEntry(dir, hdr, rdr)
-		require.NoErrorf(t, err, "UnpackEntry %s", hdr.Name)
-	}
-
-	assertIsDirectory(t, te.fsEval, filepath.Join(dir, "nondir"))
-	assertIsDirectory(t, te.fsEval, filepath.Join(dir, "nondir/foo"))
-	assertIsDirectory(t, te.fsEval, filepath.Join(dir, "nondir/foo/bar"))
-	assert.FileExists(t, filepath.Join(dir, "nondir/foo/bar/baz"))
+// runExtractionTest runs the same entries and assertions against both backends.
+// Leave FsEval unset for disk so NewTarExtractor still selects the usual
+// default or rootless evaluator.
+func runExtractionTest(t *testing.T, name string, test func(*testing.T, string, UnpackOptions)) {
+	t.Helper()
+	t.Run(filepath.Join(name, "DirRootfs"), func(t *testing.T) {
+		test(t, t.TempDir(), UnpackOptions{})
+	})
+	t.Run(filepath.Join(name, "MemRootfs"), func(t *testing.T) {
+		test(t, memRoot, UnpackOptions{FsEval: fseval.NewMemRootfs(memRoot, nil)})
+	})
 }
 
-// TestUnpackEntryParentDir ensures that when UnpackEntry hits a path that
-// doesn't have its leading directories, we create all of the parent
-// directories.
-func TestUnpackEntryParentDir(t *testing.T) {
-	rootfs := filepath.Join(t.TempDir(), "rootfs")
-	err := os.Mkdir(rootfs, 0o755)
-	require.NoError(t, err, "mkdir rootfs")
-
-	ctrValue := []byte("creating parentdirs")
-
-	// Create our header. We raw prepend the prefix because we are generating
-	// invalid tar headers.
-	hdr := &tar.Header{
-		Name:       "a/b/c/file",
-		Uid:        os.Getuid(),
-		Gid:        os.Getgid(),
-		Mode:       0o644,
-		Size:       int64(len(ctrValue)),
-		Typeflag:   tar.TypeReg,
-		ModTime:    time.Now(),
-		AccessTime: time.Now(),
-		ChangeTime: time.Now(),
+// readExtractedFile reads a regular file relative to the extraction root.
+func readExtractedFile(t *testing.T, fs fseval.FsEval, dir, name string) []byte {
+	t.Helper()
+	if m, ok := fs.(*fseval.MemRootfs); ok {
+		node := m.Root()
+		for part := range strings.SplitSeq(name, "/") {
+			node = node.Children[part]
+			require.NotNil(t, node, name)
+		}
+		require.True(t, node.Mode.IsRegular())
+		return node.Data
 	}
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	require.NoError(t, err)
+	return data
+}
 
-	te := NewTarExtractor(nil)
+// TestUnpackEntryNonDirParent checks that unpacking a child replaces a
+// non-directory parent with a directory (see issue #546).
+func TestUnpackEntryNonDirParent(t *testing.T) {
+	runExtractionTest(t, "", func(t *testing.T, dir string, unpackOptions UnpackOptions) {
+		dentries := []tarDentry{
+			{path: "nondir", ftype: tar.TypeReg},
+			{path: "nondir/foo/bar/baz", ftype: tar.TypeReg},
+		}
 
-	err = te.UnpackEntry(rootfs, hdr, bytes.NewBuffer(ctrValue))
-	require.NoErrorf(t, err, "UnpackEntry %s", hdr.Name)
+		unpackOptions.OnDiskFormat = DirRootfs{MapOptions: MapOptions{Rootless: os.Geteuid() != 0}}
 
-	ctrValueGot, err := os.ReadFile(filepath.Join(rootfs, "a/b/c/file"))
-	require.NoError(t, err, "read ctr file")
-	assert.Equal(t, ctrValue, ctrValueGot, "ctr path was not updated")
+		te := NewTarExtractor(&unpackOptions)
+
+		for _, de := range dentries {
+			hdr, rdr := tarFromDentry(de)
+			err := te.UnpackEntry(dir, hdr, rdr)
+			require.NoErrorf(t, err, "UnpackEntry %s", hdr.Name)
+		}
+
+		assertIsDirectory(t, te.fsEval, filepath.Join(dir, "nondir"))
+		assertIsDirectory(t, te.fsEval, filepath.Join(dir, "nondir/foo"))
+		assertIsDirectory(t, te.fsEval, filepath.Join(dir, "nondir/foo/bar"))
+		fi, err := te.fsEval.Lstat(filepath.Join(dir, "nondir/foo/bar/baz"))
+		require.NoError(t, err)
+		assert.True(t, fi.Mode().IsRegular())
+	})
+}
+
+// TestUnpackEntryParentDir checks implicit parents and later explicit headers.
+func TestUnpackEntryParentDir(t *testing.T) {
+	// Observe the host creation mode without changing the process umask.
+	probe := filepath.Join(t.TempDir(), "probe")
+	require.NoError(t, os.Mkdir(probe, 0o777))
+	created, err := os.Stat(probe)
+	require.NoError(t, err)
+	runExtractionTest(t, "", func(t *testing.T, dir string, unpackOptions UnpackOptions) {
+		ctrValue := []byte("creating parentdirs")
+
+		hdr := &tar.Header{
+			Name:       "a/b/c/file",
+			Uid:        os.Getuid(),
+			Gid:        os.Getgid(),
+			Mode:       0o644,
+			Size:       int64(len(ctrValue)),
+			Typeflag:   tar.TypeReg,
+			ModTime:    time.Now(),
+			AccessTime: time.Now(),
+			ChangeTime: time.Now(),
+		}
+
+		te := NewTarExtractor(&unpackOptions)
+
+		err := te.UnpackEntry(dir, hdr, bytes.NewBuffer(ctrValue))
+		require.NoErrorf(t, err, "UnpackEntry %s", hdr.Name)
+
+		assert.Equal(t, ctrValue, readExtractedFile(t, te.fsEval, dir, hdr.Name))
+		for _, name := range []string{"a", "a/b", "a/b/c"} {
+			path := filepath.Join(dir, name)
+			assertIsDirectory(t, te.fsEval, path)
+			fi, err := te.fsEval.Lstat(path)
+			require.NoError(t, err)
+			assert.Equal(t, created.Mode().Perm(), fi.Mode().Perm(), name)
+			assert.Positive(t, fi.ModTime().Unix(), name)
+		}
+		// An explicit header supersedes the initial permissions and timestamps.
+		explicit := &tar.Header{
+			Name:     "a/b",
+			Typeflag: tar.TypeDir,
+			Uid:      os.Getuid(),
+			Gid:      os.Getgid(),
+			Mode:     0o775,
+			ModTime:  testhelpers.Unix(123, 456),
+		}
+		require.NoError(t, te.UnpackEntry(dir, explicit, nil))
+		// Adding another child in a later layer must preserve that metadata.
+		next := NewTarExtractor(&unpackOptions)
+		child := *hdr
+		child.Name = "a/b/another"
+		require.NoError(t, next.UnpackEntry(dir, &child, bytes.NewReader(ctrValue)))
+		fi, err := te.fsEval.Lstat(filepath.Join(dir, "a/b"))
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o775), fi.Mode().Perm())
+		assert.Equal(t, explicit.ModTime, fi.ModTime())
+		assert.Equal(t, ctrValue, readExtractedFile(t, te.fsEval, dir, hdr.Name))
+	})
 }
 
 // TestUnpackEntryWhiteout checks whether whiteout handling is done correctly,
@@ -228,43 +279,46 @@ func TestUnpackEntryWhiteout(t *testing.T) {
 		{"DirInSubdir", "some/path/dir", true, nil},
 		{"HiddenDirInSubdir", "another/path/.hiddendir", true, nil},
 	} {
-		t.Run(test.name, func(t *testing.T) {
+		runExtractionTest(t, test.name, func(t *testing.T, dir string, unpackOptions UnpackOptions) {
 			testMtime := testhelpers.Unix(123, 456)
 			testAtime := testhelpers.Unix(789, 111)
 
-			dir := t.TempDir()
+			te := NewTarExtractor(&unpackOptions)
+			writeFile := func(path string) {
+				t.Helper()
+				w, err := te.createWriter(path)
+				require.NoError(t, err)
+				_, err = io.WriteString(w, "some value")
+				require.NoError(t, w.Close())
+				require.NoError(t, err)
+			}
 
 			rawDir, rawFile := filepath.Split(test.path)
 			wh := filepath.Join(rawDir, whPrefix+rawFile)
 
 			// Create the parent directory.
-			err := os.MkdirAll(filepath.Join(dir, rawDir), 0o755)
+			err := te.fsEval.MkdirAll(filepath.Join(dir, rawDir), 0o755)
 			require.NoError(t, err, "mkdir parent directory")
 
 			// Create the path itself.
 			if test.dir {
-				err := os.Mkdir(filepath.Join(dir, test.path), 0o755)
+				err := te.fsEval.MkdirAll(filepath.Join(dir, test.path), 0o755)
 				require.NoError(t, err)
 
 				// Make some subfiles and directories.
-				err = os.WriteFile(filepath.Join(dir, test.path, "file1"), []byte("some value"), 0o644)
+				writeFile(filepath.Join(dir, test.path, "file1"))
+				writeFile(filepath.Join(dir, test.path, "file2"))
+
+				err = te.fsEval.MkdirAll(filepath.Join(dir, test.path, ".subdir"), 0o755)
 				require.NoError(t, err)
 
-				err = os.WriteFile(filepath.Join(dir, test.path, "file2"), []byte("some value"), 0o644)
-				require.NoError(t, err)
-
-				err = os.Mkdir(filepath.Join(dir, test.path, ".subdir"), 0o755)
-				require.NoError(t, err)
-
-				err = os.WriteFile(filepath.Join(dir, test.path, ".subdir", "file3"), []byte("some value"), 0o644)
-				require.NoError(t, err)
+				writeFile(filepath.Join(dir, test.path, ".subdir", "file3"))
 			} else if rawFile != "" {
-				err := os.WriteFile(filepath.Join(dir, test.path), []byte("some value"), 0o644)
-				require.NoError(t, err)
+				writeFile(filepath.Join(dir, test.path))
 			}
 
 			// Set the modified time of the directory itself.
-			err = os.Chtimes(filepath.Join(dir, rawDir), testAtime, testMtime)
+			err = te.fsEval.Lutimes(filepath.Join(dir, rawDir), testAtime, testMtime)
 			require.NoError(t, err)
 
 			// Whiteout the path.
@@ -273,19 +327,18 @@ func TestUnpackEntryWhiteout(t *testing.T) {
 				Typeflag: tar.TypeReg,
 			}
 
-			te := NewTarExtractor(nil)
 			err = te.UnpackEntry(dir, hdr, nil)
 			if test.expectedErr != nil {
 				assert.ErrorIsf(t, err, test.expectedErr, "UnpackEntry %q whiteout should fail with expected err", hdr.Name) //nolint:testifylint // assert.*Error* makes more sense
 			} else {
 				require.NoErrorf(t, err, "UnpackEntry %q whiteout", hdr.Name)
 				// Make sure that the path is gone.
-				_, err = os.Lstat(filepath.Join(dir, test.path))
+				_, err = te.fsEval.Lstat(filepath.Join(dir, test.path))
 				assert.ErrorIs(t, err, os.ErrNotExist, "whiteout should have removed path") //nolint:testifylint // assert.*Error* makes more sense
 			}
 
 			// Make sure the parent directory wasn't modified.
-			fi, err := os.Lstat(filepath.Join(dir, rawDir))
+			fi, err := te.fsEval.Lstat(filepath.Join(dir, rawDir))
 			require.NoError(t, err, "stat parent directory")
 
 			hdr, err = tar.FileInfoHeader(fi, "")
@@ -422,28 +475,21 @@ func TestUnpackOpaqueWhiteout(t *testing.T) {
 			{tarDentry{path: "dir2/link", ftype: tar.TypeSymlink, linkname: "../badlink"}, false, false},
 		}},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			unpackOptions := UnpackOptions{
-				OnDiskFormat: DirRootfs{
-					MapOptions: MapOptions{
-						Rootless: os.Geteuid() != 0,
-					},
-				},
-			}
+		runExtractionTest(t, test.name, func(t *testing.T, dir string, unpackOptions UnpackOptions) {
+			unpackOptions.OnDiskFormat = DirRootfs{MapOptions: MapOptions{Rootless: os.Geteuid() != 0}}
 
-			dir := t.TempDir()
+			te := NewTarExtractor(&unpackOptions)
 
 			// We do all whiteouts in a subdirectory.
 			whiteoutDir := "test-subdir"
 			whiteoutRoot := filepath.Join(dir, whiteoutDir)
-			err := os.MkdirAll(whiteoutRoot, 0o755)
+			err := te.fsEval.MkdirAll(whiteoutRoot, 0o755)
 			require.NoError(t, err, "mkdir whiteout root")
 
 			// Track if we have upper entries.
 			numUpper := 0
 
-			// First we apply the non-upper files in a new TarExtractor.
-			te := NewTarExtractor(&unpackOptions)
+			// First apply the lower layer.
 			for _, de := range test.dentries {
 				// Skip upper.
 				if de.upper {
@@ -504,10 +550,7 @@ func TestUnpackOpaqueWhiteout(t *testing.T) {
 
 			// Check that the directory is empty if there's no uppers.
 			if numUpper == 0 {
-				fd, err := os.Open(whiteoutRoot)
-				require.NoError(t, err, "open whiteout root")
-
-				names, err := fd.Readdirnames(-1)
+				names, err := te.fsEval.Readdir(whiteoutRoot)
 				require.NoError(t, err, "readdir whiteout root")
 
 				assert.Empty(t, names, "whiteout root should be empty if no uppers")
@@ -519,9 +562,10 @@ func TestUnpackOpaqueWhiteout(t *testing.T) {
 // TestUnpackHardlink makes sure that hardlinks are correctly unpacked in all
 // cases. In particular when it comes to hardlinks to symlinks.
 func TestUnpackHardlink(t *testing.T) {
-	// Create the files we're going to play with.
-	dir := t.TempDir()
+	runExtractionTest(t, "", testUnpackHardlink)
+}
 
+func testUnpackHardlink(t *testing.T, dir string, unpackOptions UnpackOptions) {
 	var (
 		hdr *tar.Header
 		err error
@@ -533,7 +577,7 @@ func TestUnpackHardlink(t *testing.T) {
 		hardFileB = "hard link to symlink"
 	)
 
-	te := NewTarExtractor(nil)
+	te := NewTarExtractor(&unpackOptions)
 
 	// Regular file.
 	hdr = &tar.Header{
@@ -586,20 +630,17 @@ func TestUnpackHardlink(t *testing.T) {
 	require.NoErrorf(t, err, "UnpackEntry %s", hdr.Name)
 
 	// Make sure that the contents are as expected.
-	ctrValueGot, err := os.ReadFile(filepath.Join(dir, regFile))
-	require.NoError(t, err, "read regular file contents")
+	ctrValueGot := readExtractedFile(t, te.fsEval, dir, regFile)
 	assert.Equal(t, ctrValue, ctrValueGot, "regular file contents should match tar entry")
 
 	// Now we have to check the inode numbers.
-	var regFi, symFi, hardAFi, hardBFi unix.Stat_t
-
-	err = unix.Lstat(filepath.Join(dir, regFile), &regFi)
+	regFi, err := te.fsEval.Lstatx(filepath.Join(dir, regFile))
 	require.NoError(t, err, "lstat regular file")
-	err = unix.Lstat(filepath.Join(dir, symFile), &symFi)
+	symFi, err := te.fsEval.Lstatx(filepath.Join(dir, symFile))
 	require.NoError(t, err, "lstat symlink")
-	err = unix.Lstat(filepath.Join(dir, hardFileA), &hardAFi)
+	hardAFi, err := te.fsEval.Lstatx(filepath.Join(dir, hardFileA))
 	require.NoError(t, err, "lstat hardlink to regular file")
-	err = unix.Lstat(filepath.Join(dir, hardFileB), &hardBFi)
+	hardBFi, err := te.fsEval.Lstatx(filepath.Join(dir, hardFileB))
 	require.NoError(t, err, "lstat hardlink to symlink")
 
 	// Check inode numbers of regular hardlink.
@@ -612,9 +653,9 @@ func TestUnpackHardlink(t *testing.T) {
 	assert.Equal(t, symFi.Ino, hardBFi.Ino, "hardlink to symlink should have same inode number as the symlink")
 
 	// Double-check readlink.
-	linknameA, err := os.Readlink(filepath.Join(dir, symFile))
+	linknameA, err := te.fsEval.Readlink(filepath.Join(dir, symFile))
 	require.NoError(t, err, "readlink symlink")
-	linknameB, err := os.Readlink(filepath.Join(dir, hardFileB))
+	linknameB, err := te.fsEval.Readlink(filepath.Join(dir, hardFileB))
 	require.NoError(t, err, "readlink symlink to hardlink")
 	assert.Equal(t, linknameA, linknameB, "hardlink to symlink should have same readlink data")
 
@@ -627,10 +668,6 @@ func TestUnpackHardlink(t *testing.T) {
 
 // TestUnpackEntryMap checks that the mapOptions handling works.
 func TestUnpackEntryMap(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("mapOptions tests only work with root privileges")
-	}
-
 	for _, test := range []struct {
 		name   string
 		uidMap rspec.LinuxIDMapping
@@ -652,9 +689,10 @@ func TestUnpackEntryMap(t *testing.T) {
 			rspec.LinuxIDMapping{HostID: uint32(os.Getgid() + 200), ContainerID: 0, Size: 100},
 		},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			// Create the files we're going to play with.
-			dir := t.TempDir()
+		runExtractionTest(t, test.name, func(t *testing.T, dir string, unpackOptions UnpackOptions) {
+			if unpackOptions.FsEval == nil && os.Geteuid() != 0 {
+				t.Skip("on-disk ID mapping requires root privileges")
+			}
 
 			var (
 				hdrUid, hdrGid int //nolint:revive // Uid/Gid preferred
@@ -669,14 +707,13 @@ func TestUnpackEntryMap(t *testing.T) {
 				symDir   = "link-dir"
 			)
 
-			te := NewTarExtractor(&UnpackOptions{
-				OnDiskFormat: DirRootfs{
-					MapOptions: MapOptions{
-						UIDMappings: []rspec.LinuxIDMapping{test.uidMap},
-						GIDMappings: []rspec.LinuxIDMapping{test.gidMap},
-					},
+			unpackOptions.OnDiskFormat = DirRootfs{
+				MapOptions: MapOptions{
+					UIDMappings: []rspec.LinuxIDMapping{test.uidMap},
+					GIDMappings: []rspec.LinuxIDMapping{test.gidMap},
 				},
-			})
+			}
+			te := NewTarExtractor(&unpackOptions)
 
 			// Regular file.
 			hdrUid, hdrGid = 0, 0
@@ -694,7 +731,7 @@ func TestUnpackEntryMap(t *testing.T) {
 			err = te.UnpackEntry(dir, hdr, bytes.NewBuffer(ctrValue))
 			require.NoErrorf(t, err, "UnpackEntry %s", hdr.Name)
 
-			err = unix.Lstat(filepath.Join(dir, hdr.Name), &fi)
+			fi, err = te.fsEval.Lstatx(filepath.Join(dir, hdr.Name))
 			require.NoErrorf(t, err, "lstat %s", hdr.Name)
 			assert.EqualValuesf(t, int(test.uidMap.HostID)+hdrUid, fi.Uid, "file %s uid mapping", hdr.Name)
 			assert.EqualValuesf(t, int(test.gidMap.HostID)+hdrGid, fi.Gid, "file %s gid mapping", hdr.Name)
@@ -714,7 +751,7 @@ func TestUnpackEntryMap(t *testing.T) {
 			err = te.UnpackEntry(dir, hdr, nil)
 			require.NoErrorf(t, err, "UnpackEntry %s", hdr.Name)
 
-			err = unix.Lstat(filepath.Join(dir, hdr.Name), &fi)
+			fi, err = te.fsEval.Lstatx(filepath.Join(dir, hdr.Name))
 			require.NoErrorf(t, err, "lstat %s", hdr.Name)
 			assert.EqualValuesf(t, int(test.uidMap.HostID)+hdrUid, fi.Uid, "file %s uid mapping", hdr.Name)
 			assert.EqualValuesf(t, int(test.gidMap.HostID)+hdrGid, fi.Gid, "file %s gid mapping", hdr.Name)
@@ -734,7 +771,7 @@ func TestUnpackEntryMap(t *testing.T) {
 			err = te.UnpackEntry(dir, hdr, nil)
 			require.NoErrorf(t, err, "UnpackEntry %s", hdr.Name)
 
-			err = unix.Lstat(filepath.Join(dir, hdr.Name), &fi)
+			fi, err = te.fsEval.Lstatx(filepath.Join(dir, hdr.Name))
 			require.NoErrorf(t, err, "lstat %s", hdr.Name)
 			assert.EqualValuesf(t, int(test.uidMap.HostID)+hdrUid, fi.Uid, "file %s uid mapping", hdr.Name)
 			assert.EqualValuesf(t, int(test.gidMap.HostID)+hdrGid, fi.Gid, "file %s gid mapping", hdr.Name)
@@ -754,7 +791,7 @@ func TestUnpackEntryMap(t *testing.T) {
 			err = te.UnpackEntry(dir, hdr, nil)
 			require.NoErrorf(t, err, "UnpackEntry %s", hdr.Name)
 
-			err = unix.Lstat(filepath.Join(dir, hdr.Name), &fi)
+			fi, err = te.fsEval.Lstatx(filepath.Join(dir, hdr.Name))
 			require.NoErrorf(t, err, "lstat %s", hdr.Name)
 			assert.EqualValuesf(t, int(test.uidMap.HostID)+hdrUid, fi.Uid, "file %s uid mapping", hdr.Name)
 			assert.EqualValuesf(t, int(test.gidMap.HostID)+hdrGid, fi.Gid, "file %s gid mapping", hdr.Name)
@@ -763,19 +800,22 @@ func TestUnpackEntryMap(t *testing.T) {
 }
 
 func TestIsDirlink(t *testing.T) {
-	dir := t.TempDir()
+	runExtractionTest(t, "", testIsDirlink)
+}
 
-	err := os.Mkdir(filepath.Join(dir, "test_dir"), 0o755)
+func testIsDirlink(t *testing.T, dir string, unpackOptions UnpackOptions) {
+	te := NewTarExtractor(&unpackOptions)
+
+	err := te.fsEval.MkdirAll(filepath.Join(dir, "test_dir"), 0o755)
 	require.NoError(t, err)
 
-	file, err := os.Create(filepath.Join(dir, "test_file"))
+	file, err := te.createWriter(filepath.Join(dir, "test_file"))
 	require.NoError(t, err)
-	_ = file.Close()
+	require.NoError(t, file.Close())
 
-	err = os.Symlink("test_dir", filepath.Join(dir, "link"))
+	err = te.fsEval.Symlink("test_dir", filepath.Join(dir, "link"))
 	require.NoError(t, err)
 
-	te := NewTarExtractor(nil)
 	// Basic symlink usage.
 	dirlink, err := te.isDirlink(dir, filepath.Join(dir, "link"))
 	require.NoError(t, err, "isDirlink symlink to directory")
@@ -794,7 +834,7 @@ func TestIsDirlink(t *testing.T) {
 	assert.Error(t, err, "isDirlink file") //nolint:testifylint // assert.*Error* makes more sense
 
 	// Break the symlink.
-	err = os.Remove(filepath.Join(dir, "test_dir"))
+	err = te.fsEval.RemoveAll(filepath.Join(dir, "test_dir"))
 	require.NoError(t, err, "delete symlink target")
 
 	dirlink, err = te.isDirlink(dir, filepath.Join(dir, "link"))
@@ -802,9 +842,9 @@ func TestIsDirlink(t *testing.T) {
 	assert.False(t, dirlink, "broken symlink to directory is not a dirlink")
 
 	// Point the symlink to a file.
-	err = os.Remove(filepath.Join(dir, "link"))
+	err = te.fsEval.RemoveAll(filepath.Join(dir, "link"))
 	require.NoError(t, err)
-	err = os.Symlink("test_file", filepath.Join(dir, "link"))
+	err = te.fsEval.Symlink("test_file", filepath.Join(dir, "link"))
 	require.NoError(t, err)
 
 	dirlink, err = te.isDirlink(dir, filepath.Join(dir, "link"))

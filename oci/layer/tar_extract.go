@@ -99,9 +99,12 @@ type TarExtractor struct {
 func NewTarExtractor(opt *UnpackOptions) *TarExtractor {
 	opt = opt.fill()
 
-	fsEval := fseval.Default
-	if opt.MapOptions().Rootless {
-		fsEval = fseval.Rootless
+	fsEval := opt.FsEval
+	if fsEval == nil {
+		fsEval = fseval.Default
+		if opt.MapOptions().Rootless {
+			fsEval = fseval.Rootless
+		}
 	}
 
 	// We only need the whiteout trie for overlayfs extraction.
@@ -121,6 +124,31 @@ func NewTarExtractor(opt *UnpackOptions) *TarExtractor {
 	}
 }
 
+func (te *TarExtractor) createWriter(path string) (io.WriteCloser, error) {
+	if wc, ok := te.fsEval.(fseval.WriterCreator); ok {
+		return wc.CreateWriter(path)
+	}
+	return te.fsEval.Create(path)
+}
+
+func (te *TarExtractor) createRootlessDevice(path string) (Err error) {
+	fh, err := te.createWriter(path)
+	if err != nil {
+		return fmt.Errorf("create rootless block: %w", err)
+	}
+	defer funchelpers.VerifyClose(&Err, fh)
+	// Preserve descriptor-based chmod for disk-backed files.
+	if f, ok := fh.(*os.File); ok {
+		err = f.Chmod(0)
+	} else {
+		err = te.fsEval.Chmod(path, 0)
+	}
+	if err != nil {
+		return fmt.Errorf("chmod 0 rootless block: %w", err)
+	}
+	return nil
+}
+
 // restoreMetadata applies the state described in tar.Header to the filesystem
 // at the given path. No sanity checking is done of the tar.Header's pathname
 // or other information. In addition, no mapping is done of the header.
@@ -137,9 +165,14 @@ func (te *TarExtractor) restoreMetadata(path string, hdr *tar.Header) error {
 	// Apply the owner. If we are rootless then "user.rootlesscontainers" has
 	// already been set up by unmapHeader, so nothing to do here.
 	if !te.onDiskFmt.Map().Rootless {
-		// NOTE: This is not done through fsEval.
-		if err := os.Lchown(path, hdr.Uid, hdr.Gid); err != nil {
-			return fmt.Errorf("restore chown metadata: %s: %w", path, err)
+		var chownErr error
+		if lc, ok := te.fsEval.(fseval.Lchowner); ok {
+			chownErr = lc.Lchown(path, hdr.Uid, hdr.Gid)
+		} else {
+			chownErr = os.Lchown(path, hdr.Uid, hdr.Gid)
+		}
+		if chownErr != nil {
+			return fmt.Errorf("restore chown metadata: %s: %w", path, chownErr)
 		}
 	}
 
@@ -772,7 +805,7 @@ func (te *TarExtractor) UnpackEntry(root string, hdr *tar.Header, r io.Reader) (
 	// regular file
 	case tar.TypeReg, tar.TypeRegA: //nolint:staticcheck // SA1019: TypeRegA is deprecated but for compatibility we need to support it
 		// Create a new file, then just copy the data.
-		fh, err := te.fsEval.Create(path)
+		fh, err := te.createWriter(path)
 		if err != nil {
 			return fmt.Errorf("create regular: %w", err)
 		}
@@ -855,13 +888,8 @@ func (te *TarExtractor) UnpackEntry(root string, hdr *tar.Header, r io.Reader) (
 		//       This would break distribution images fairly badly.
 		if te.partialRootless {
 			log.Warnf("rootless{%s} creating empty file in place of device %d:%d", hdr.Name, hdr.Devmajor, hdr.Devminor)
-			fh, err := te.fsEval.Create(path)
-			if err != nil {
-				return fmt.Errorf("create rootless block: %w", err)
-			}
-			defer funchelpers.VerifyClose(&Err, fh)
-			if err := fh.Chmod(0); err != nil {
-				return fmt.Errorf("chmod 0 rootless block: %w", err)
+			if err := te.createRootlessDevice(path); err != nil {
+				return err
 			}
 			goto out
 		}
